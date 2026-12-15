@@ -1,0 +1,75 @@
+%%writefile netcdf_tools.py
+"""Utilities for converting NetCDF to csv."""
+#Generate netcdf_tools.py in your own notebook
+
+from pathlib import Path
+
+import pandas as pd
+import xarray as xr
+
+
+def netcdf_convert_csv(nc_path, csv_path=None, variables=None, dropna=True):
+    """Convert a NetCDF (.nc) file to a CSV and return it as a DataFrame.
+
+    Parameters
+    ----------
+    nc_path : str or Path
+        Path to the input .nc file.
+    csv_path : str or Path, 
+        Where to write the CSV. Defaults to the .nc path with a .csv extension.
+    variables : str or list of str, 
+        Data variables to keep. Defaults to all variables.
+    dropna : bool, default True
+        Drop rows where every data variable is NaN.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The converted table (the same data written to csv_path).
+
+    Raises
+    ------
+    FileNotFoundError
+        If nc_path does not exist.
+    ValueError
+        If nc_path is not a .nc file.
+    KeyError
+        If a requested variable is not in the file.
+    """
+    nc_path = Path(nc_path)
+
+    if not nc_path.is_file():
+        raise FileNotFoundError(f"NetCDF file not found: {nc_path}")
+    if nc_path.suffix.lower() != ".nc":
+        raise ValueError(f"Expected a .nc file, got: {nc_path.name}")
+
+    csv_path = Path(csv_path) if csv_path else nc_path.with_suffix(".csv")
+
+    with xr.open_dataset(nc_path) as ds:
+        if variables is not None:
+            variables = [variables] if isinstance(variables, str) else list(variables)
+            missing = [v for v in variables if v not in ds.data_vars]
+            if missing:
+                raise KeyError(
+                    f"Variables not found: {missing}. Available: {list(ds.data_vars)}"
+                )
+            ds = ds[variables]
+
+        df = ds.to_dataframe().reset_index()
+        data_cols = list(ds.data_vars)
+
+    df = df.rename(
+        columns={
+            "valid_time": "date",
+            "time": "date",
+            "latitude": "lat",
+            "longitude": "lon",
+        }
+    )
+
+    if dropna:
+        df = df.dropna(subset=data_cols, how="all")
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(csv_path, index=False)
+    return df
