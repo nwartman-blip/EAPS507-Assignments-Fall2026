@@ -1,0 +1,355 @@
+%%writefile netcdf_tools.py
+"""Convert ERA5 NetCDF data to CSV and analyze seasonal temperature trends."""
+
+import calendar
+import warnings
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import xarray as xr
+from scipy import stats
+
+COORD_COLUMNS = {"date", "lat", "lon", "pressure_level", "level", "number", "expver"}
+
+MOUNTAIN_RANGES = {
+    "Uinta":      {"lat": (40.3, 41.1), "lon": (-111.4, -109.0)},
+    "Wind River": {"lat": (42.3, 43.4), "lon": (-110.1, -108.9)},
+    "Bighorn":    {"lat": (43.9, 45.2), "lon": (-107.9, -106.8)},
+}
+
+
+def netcdf_convert_csv(nc_path, csv_path=None, variables=None, dropna=True):
+    """Convert a NetCDF (.nc) file to a long-format CSV and return it as a DataFrame.
+
+    Parameters
+    ----------
+    nc_path : str or Path
+        Input .nc file.
+    csv_path : str or Path, optional
+        Output CSV. Defaults to the .nc path with a .csv extension.
+    variables : str or list of str, optional
+        Data variables to keep. Defaults to all.
+    dropna : bool, default True
+        Drop rows where every data variable is NaN.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns date, lat, lon, plus one per data variable.
+
+    Raises
+    ------
+    FileNotFoundError
+        If nc_path does not exist.
+    ValueError
+        If nc_path is not a .nc file.
+    KeyError
+        If a requested variable is not in the file.
+    """
+    nc_path = Path(nc_path)
+    if not nc_path.is_file():
+        raise FileNotFoundError(f"NetCDF file not found: {nc_path}")
+    if nc_path.suffix.lower() != ".nc":
+        raise ValueError(f"Expected a .nc file, got: {nc_path.name}")
+    csv_path = Path(csv_path) if csv_path else nc_path.with_suffix(".csv")
+
+    with xr.open_dataset(nc_path) as ds:
+        if variables is not None:
+            variables = [variables] if isinstance(variables, str) else list(variables)
+            missing = [v for v in variables if v not in ds.data_vars]
+            if missing:
+                raise KeyError(f"Variables not found: {missing}. Available: {list(ds.data_vars)}")
+            ds = ds[variables]
+        df = ds.to_dataframe().reset_index()
+        data_cols = list(ds.data_vars)
+
+    df = df.rename(columns={"valid_time": "date", "time": "date",
+                            "latitude": "lat", "longitude": "lon"})
+    if dropna:
+        df = df.dropna(subset=data_cols, how="all")
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(csv_path, index=False)
+    return df
+
+
+def csv_statistics(csv_path, variable=None, months=None, verbose=True):
+    """Read a converted CSV, prepare it for analysis, and summarize it.
+
+    Converts temperature to deg C (if in Kelvin), wraps longitude to -180..180,
+    and adds cos(latitude) area weights.
+
+    Parameters
+    ----------
+    csv_path : str or Path
+        CSV from netcdf_convert_csv (needs date, lat, lon columns).
+    variable : str, optional
+        Temperature column. Defaults to the first non-coordinate column.
+    months : sequence of int, optional
+        Keep only these calendar months.
+    verbose : bool, default True
+        Print the summary and describe() table.
+
+    Returns
+    -------
+    df : pandas.DataFrame
+        Columns date, lat, lon, temp (deg C), w (weight), wt (temp * w).
+    summary : dict
+        rows, start, end, n_gridpoints, mean_C, std_C, min_C, max_C.
+
+    Raises
+    ------
+    FileNotFoundError
+        If csv_path does not exist.
+    KeyError
+        If required columns or the requested variable are missing.
+    ValueError
+        If no data remain after selecting months.
+    """
+    csv_path = Path(csv_path)
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"CSV not found: {csv_path}")
+
+    df = pd.read_csv(csv_path, parse_dates=["date"])
+    missing = {"date", "lat", "lon"} - set(df.columns)
+    if missing:
+        raise KeyError(f"CSV is missing required columns: {sorted(missing)}")
+
+    if variable is None:
+        candidates = [c for c in df.columns if c not in COORD_COLUMNS]
+        if not candidates:
+            raise KeyError("No data column found in CSV.")
+        variable = candidates[0]
+    elif variable not in df.columns:
+        raise KeyError(f"Variable '{variable}' not in CSV. Columns: {list(df.columns)}")
+
+    df = df.dropna(subset=[variable])
+    if months is not None:
+        df = df[df["date"].dt.month.isin(months)]
+        if df.empty:
+            raise ValueError(f"No data found in months {list(months)}.")
+
+    temp = df[variable] - 273.15 if df[variable].mean() > 150 else df[variable]
+    weight = np.cos(np.deg2rad(df["lat"]))
+    df = df.assign(lon=((df["lon"] + 180) % 360) - 180, temp=temp,
+                   w=weight, wt=temp * weight)[["date", "lat", "lon", "temp", "w", "wt"]]
+
+    summary = {
+        "rows": len(df),
+        "start": df["date"].min(),
+        "end": df["date"].max(),
+        "n_gridpoints": len(df[["lat", "lon"]].drop_duplicates()),
+        "mean_C": df["temp"].mean(),
+        "std_C": df["temp"].std(),
+        "min_C": df["temp"].min(),
+        "max_C": df["temp"].max(),
+    }
+    if verbose:
+        print(summary)
+        print(df.describe())
+    return df, summary
+
+
+def plot_temperature_trend(csv_path, variable=None, save_path=None, show=True):
+    """Plot daily mean temperature vs. time and fit a linear trend.
+
+    Parameters
+    ----------
+    csv_path : str or Path
+        CSV from netcdf_convert_csv.
+    variable : str, optional
+        Temperature column. Defaults to the first data column.
+    save_path : str or Path, optional
+        Save the figure here.
+    show : bool, default True
+        Display the figure.
+
+    Returns
+    -------
+    daily : pandas.DataFrame
+        Columns date, temp_C (area-weighted daily mean).
+    trend : dict
+        slope_per_decade, r_squared, p_value, increasing (slope > 0 and p < 0.05).
+
+    Raises
+    ------
+    FileNotFoundError, KeyError, ValueError
+        See csv_statistics. ValueError is also raised for fewer than 3 days.
+    """
+    df, _ = csv_statistics(csv_path, variable, verbose=False)
+    grouped = df.groupby(df["date"].dt.floor("D"))
+    daily = (grouped["wt"].sum() / grouped["w"].sum()).rename("temp_C")
+    daily = daily.rename_axis("date").reset_index()
+    if len(daily) < 3:
+        raise ValueError("Need at least 3 days of data to fit a trend.")
+
+    days = (daily["date"] - daily["date"].iloc[0]).dt.days.to_numpy()
+    fit = stats.linregress(days, daily["temp_C"].to_numpy())
+    trend = {"slope_per_decade": fit.slope * 3652.5, "r_squared": fit.rvalue ** 2,
+             "p_value": fit.pvalue, "increasing": bool(fit.slope > 0 and fit.pvalue < 0.05)}
+
+    fig, ax = plt.subplots(figsize=(11, 5))
+    ax.plot(daily["date"], daily["temp_C"], lw=0.6, alpha=0.7, label="Daily mean")
+    ax.plot(daily["date"], fit.intercept + fit.slope * days, "r-", lw=2,
+            label=f"Trend: {trend['slope_per_decade']:+.2f} °C/decade")
+    ax.set(xlabel="Date", ylabel="Temperature (°C)",
+           title=f"Daily mean temperature (R² = {trend['r_squared']:.3f}, "
+                 f"p = {trend['p_value']:.3g})")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=200)
+    plt.show() if show else plt.close(fig)
+    return daily, trend
+
+
+def plot_seasonal_trend(csv_path, months=(11, 12, 1, 2), variable=None, region=None,
+                        ax=None, title=None, save_path=None, show=True):
+    """Plot the multi-month seasonal mean temperature for each year and fit a trend.
+
+    Seasons are labeled by the year they start (for Nov-Feb, 1980 is Nov 1980
+    to Feb 1981). Seasons missing any month are dropped.
+
+    Parameters
+    ----------
+    csv_path : str or Path
+        CSV from netcdf_convert_csv.
+    months : sequence of int, default (11, 12, 1, 2)
+        Season months in chronological order, starting with the first.
+    variable : str, optional
+        Temperature column. Defaults to the first data column.
+    region : dict, optional
+        {"lat": (min, max), "lon": (min, max)}. Defaults to the whole grid.
+        If no grid point falls inside, the nearest point is used with a warning.
+    ax : matplotlib Axes, optional
+        Draw on this axis instead of making a new figure.
+    title : str, optional
+        Plot title prefix (also names the region in warnings).
+    save_path : str or Path, optional
+        Save the figure here (new figures only).
+    show : bool, default True
+        Display the figure (new figures only).
+
+    Returns
+    -------
+    seasonal : pandas.DataFrame
+        Columns season (start year), temp_C.
+    trend : dict
+        slope_per_decade, r_squared, p_value, increasing, n_gridpoints.
+
+    Raises
+    ------
+    FileNotFoundError, KeyError
+        See csv_statistics.
+    ValueError
+        If months are invalid, the region box is invalid, or fewer than 3
+        complete seasons are available.
+    """
+    months = list(months)
+    if not months or len(set(months)) != len(months) or any(m < 1 or m > 12 for m in months):
+        raise ValueError("months must be unique integers between 1 and 12.")
+    df, _ = csv_statistics(csv_path, variable, months, verbose=False)
+
+    if region is not None:
+        (lat0, lat1), (lon0, lon1) = region["lat"], region["lon"]
+        if lat0 >= lat1 or lon0 >= lon1:
+            raise ValueError(f"Invalid box for {title}: min must be less than max.")
+        sub = df[df["lat"].between(lat0, lat1) & df["lon"].between(lon0, lon1)]
+        if sub.empty:
+            grid = df[["lat", "lon"]].drop_duplicates()
+            dist = (grid["lat"] - (lat0 + lat1) / 2) ** 2 + (grid["lon"] - (lon0 + lon1) / 2) ** 2
+            point = grid.loc[dist.idxmin()]
+            sub = df[(df["lat"] == point["lat"]) & (df["lon"] == point["lon"])]
+            warnings.warn(f"No grid points inside the {title} box; "
+                          f"using the nearest point ({point['lat']}, {point['lon']}).")
+        df = sub
+
+    month, year = df["date"].dt.month, df["date"].dt.year
+    grouped = df.assign(season=np.where(month < months[0], year - 1, year),
+                        month=month).groupby("season")
+    means = grouped["wt"].sum() / grouped["w"].sum()
+    means = means[grouped["month"].nunique() == len(months)]
+    if len(means) < 3:
+        raise ValueError(f"Need at least 3 complete seasons; found {len(means)}.")
+
+    years = means.index.to_numpy(dtype=float)
+    fit = stats.linregress(years, means.to_numpy())
+    trend = {"slope_per_decade": fit.slope * 10, "r_squared": fit.rvalue ** 2,
+             "p_value": fit.pvalue, "increasing": bool(fit.slope > 0 and fit.pvalue < 0.05),
+             "n_gridpoints": len(df[["lat", "lon"]].drop_duplicates())}
+
+    label = f"{calendar.month_abbr[months[0]]}-{calendar.month_abbr[months[-1]]}"
+    own_figure = ax is None
+    if own_figure:
+        fig, ax = plt.subplots(figsize=(11, 5))
+    ax.plot(years, means, "o-", lw=1, ms=4, alpha=0.8, label=f"{label} mean")
+    ax.plot(years, fit.intercept + fit.slope * years, "r-", lw=2,
+            label=f"Trend: {trend['slope_per_decade']:+.2f} °C/decade")
+    ax.set_title(f"{title or label + ' mean temperature'} "
+                 f"(R² = {trend['r_squared']:.3f}, p = {trend['p_value']:.3g})")
+    ax.set(xlabel="Season start year", ylabel="Temperature (°C)")
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+    if own_figure:
+        fig.tight_layout()
+        if save_path:
+            fig.savefig(save_path, dpi=200)
+        plt.show() if show else plt.close(fig)
+
+    seasonal = means.rename("temp_C").rename_axis("season").reset_index()
+    return seasonal, trend
+
+
+def plot_mountain_range_trends(csv_path, months=(11, 12, 1, 2), ranges=None,
+                               variable=None, save_path=None, show=True):
+    """Compare seasonal temperature trends over several mountain ranges.
+
+    Parameters
+    ----------
+    csv_path : str or Path
+        CSV from netcdf_convert_csv.
+    months : sequence of int, default (11, 12, 1, 2)
+        Season months in chronological order, starting with the first.
+    ranges : dict, optional
+        {name: {"lat": (min, max), "lon": (min, max)}}. Defaults to
+        MOUNTAIN_RANGES (Uinta, Wind River, Bighorn).
+    variable : str, optional
+        Temperature column. Defaults to the first data column.
+    save_path : str or Path, optional
+        Save the figure here.
+    show : bool, default True
+        Display the figure.
+
+    Returns
+    -------
+    seasonal : pandas.DataFrame
+        One column per range, indexed by season start year (deg C).
+    results : dict
+        {range name: trend dict from plot_seasonal_trend}.
+
+    Raises
+    ------
+    FileNotFoundError, KeyError, ValueError
+        See plot_seasonal_trend.
+    """
+    ranges = MOUNTAIN_RANGES if ranges is None else ranges
+    fig, axes = plt.subplots(len(ranges), 1, figsize=(11, 3.5 * len(ranges)),
+                             sharex=True, squeeze=False)
+
+    series, results = {}, {}
+    for ax, (name, box) in zip(axes[:, 0], ranges.items()):
+        seasonal, results[name] = plot_seasonal_trend(
+            csv_path, months, variable, region=box, ax=ax, title=name)
+        series[name] = seasonal.set_index("season")["temp_C"]
+
+    label = f"{calendar.month_abbr[months[0]]}-{calendar.month_abbr[months[-1]]}"
+    fig.suptitle(f"{label} mean temperature by mountain range")
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=200)
+    plt.show() if show else plt.close(fig)
+    return pd.DataFrame(series), results
