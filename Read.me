@@ -1,5 +1,21 @@
 This is going to serve as the read.me file as I go through the process of developing my project.
 I will be using daily data from copernicus to investigate a potential increase in 500 hPa temperature throughout northeast Utah and the Majority of Wyoming. 
 This is motivated by my inquiry into how I can expect the climatological weather to be for hiking and other outdoor activities in the area during Winter. 
+The data source is copernicus.
 
 Requirements for environment can be found in requirements.txt
+
+Data is called "10068cc9d7872571f0f9927d73eeaa54.nc", which is the 500hPa temperatures in Kelvin between 45.5N to 40N and 79W to 83.5W.
+
+There are five functions within this branch.
+
+rangesstats which are the seasonal trends of the individual mountain ranges.
+VerifyFunc, which is what I used in order to verify if my module was updating with each function.
+csvstatistics, which is the function I would use to interrogate my dataset.
+netcdf to csv function, is the function I used to transform my initial netcdf4 data into a csv.
+seasonal trend is the code I used to generate the seasonal trend statistics and plots for my dataset.
+
+netcdf_tools is the module where all of my functions reside. 
+
+The functions should be run in order of how they appear in the netcdf_tools module which is the easiest way to run the functions.
+
