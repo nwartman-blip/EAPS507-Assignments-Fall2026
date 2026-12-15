@@ -1,0 +1,14 @@
+import sys, pathlib
+
+p = pathlib.Path(r"c:\Users\Noah\Downloads\VS code\EAPS 507\Data\netcdf_tools.py")
+
+# 1. Is the function in the file on disk?
+text = p.read_text(encoding="utf-8")
+print("Function on disk:", "def plot_seasonal_trend" in text)
+print("import calendar on disk:", "import calendar" in text)
+
+# 2. Drop the cached module and import fresh
+sys.modules.pop("netcdf_tools", None)
+sys.path.insert(0, str(p.parent))
+import netcdf_tools
+print([n for n in dir(netcdf_tools) if not n.startswith("_")])
