@@ -1,0 +1,70 @@
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from netcdf_tools import netcdf_convert_csv
+
+
+def test_netcdf_convert_csv(nc_file, out_csv, verbose=True):
+    """Run normal, failure, and vectorized tests on netcdf_convert_csv.
+
+    Parameters
+    ----------
+    nc_file : str or Path
+        Path to the input .nc file.
+    out_csv : str or Path
+        Where the test CSV should be written.
+    verbose : bool, default True
+        Print the shape, head, and summary statistics of the converted data.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The CSV contents read back in, for further use.
+
+    Raises
+    ------
+    AssertionError
+        If any test fails.
+    """
+    nc_file, out_csv = Path(nc_file), Path(out_csv)
+
+    # --- Normal case: convert, then read the CSV back in ---------------------
+    df_returned = netcdf_convert_csv(nc_file, out_csv)
+    df = pd.read_csv(out_csv, parse_dates=["date"])
+
+    if verbose:
+        print(df.shape)
+        print(df.head())
+        print(df.describe())
+
+    assert out_csv.exists()
+    assert {"date", "lat", "lon"}.issubset(df.columns)
+    assert df.shape == df_returned.shape
+
+    # --- Failure cases: these should raise errors ----------------------------
+    with pytest.raises(FileNotFoundError):
+        netcdf_convert_csv(nc_file.with_name("does_not_exist.nc"))
+
+    with pytest.raises(KeyError):
+        netcdf_convert_csv(nc_file, out_csv, variables="not_a_variable")
+
+    # --- Vectorized test: CSV mean matches xarray's whole-array mean ---------
+    with xr.open_dataset(nc_file) as ds:
+        var = list(ds.data_vars)[0]
+        expected_mean = float(ds[var].mean())   # vectorized over the full grid
+
+    assert np.isclose(df[var].mean(), expected_mean)
+
+    print("All tests passed.")
+    return df
+
+
+# Call it
+df = test_netcdf_convert_csv(
+    Path("10068cc9d7872571f0f9927d73eeaa54.nc"),
+    Path("lon_lat_data.csv"),
+)
