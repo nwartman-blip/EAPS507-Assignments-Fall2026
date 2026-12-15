@@ -1,0 +1,49 @@
+def plot_mountain_range_trends(csv_path, months=(11, 12, 1, 2), ranges=None,
+                               variable=None, save_path=None, show=True):
+    """Compare seasonal temperature trends over several mountain ranges.
+
+    Parameters
+    ----------
+    csv_path : str or Path
+        CSV from netcdf_convert_csv.
+    months : sequence of int, default (11, 12, 1, 2)
+        Season months in chronological order, starting with the first.
+    ranges : dict, optional
+        {name: {"lat": (min, max), "lon": (min, max)}}. Defaults to
+        MOUNTAIN_RANGES (Uinta, Wind River, Bighorn).
+    variable : str, optional
+        Temperature column. Defaults to the first data column.
+    save_path : str or Path, optional
+        Save the figure here.
+    show : bool, default True
+        Display the figure.
+
+    Returns
+    -------
+    seasonal : pandas.DataFrame
+        One column per range, indexed by season start year (deg C).
+    results : dict
+        {range name: trend dict from plot_seasonal_trend}.
+
+    Raises
+    ------
+    FileNotFoundError, KeyError, ValueError
+        See plot_seasonal_trend.
+    """
+    ranges = MOUNTAIN_RANGES if ranges is None else ranges
+    fig, axes = plt.subplots(len(ranges), 1, figsize=(11, 3.5 * len(ranges)),
+                             sharex=True, squeeze=False)
+
+    series, results = {}, {}
+    for ax, (name, box) in zip(axes[:, 0], ranges.items()):
+        seasonal, results[name] = plot_seasonal_trend(
+            csv_path, months, variable, region=box, ax=ax, title=name)
+        series[name] = seasonal.set_index("season")["temp_C"]
+
+    label = f"{calendar.month_abbr[months[0]]}-{calendar.month_abbr[months[-1]]}"
+    fig.suptitle(f"{label} mean temperature by mountain range")
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=200)
+    plt.show() if show else plt.close(fig)
+    return pd.DataFrame(series), results
