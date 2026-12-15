@@ -1,0 +1,135 @@
+def plot_seasonal_trend(csv_path, months=(11, 12, 1, 2), variable=None,
+                        save_path=None, show=True):
+    """Plot the mean temperature of a multi-month season for each year and test for a trend.
+
+    Grid points are combined with cos(latitude) area weighting, and every
+    time step in the chosen months is averaged into one value per season.
+    Seasons are labeled by the year in which they start (for Nov-Feb, the
+    2020 season is Nov 2020 - Feb 2021). Incomplete seasons are dropped.
+
+    Parameters
+    ----------
+    csv_path : str or Path
+        CSV produced by netcdf_convert_csv (needs date, lat, lon columns).
+    months : sequence of int, default (11, 12, 1, 2)
+        Months in the season, in chronological order starting with the first
+        month (e.g. (12, 1, 2) for DJF). The season may span New Year.
+    variable : str, optional
+        Name of the temperature column. Defaults to the first data column.
+    save_path : str or Path, optional
+        If given, the figure is saved here (e.g. "nov_feb_trend.png").
+    show : bool, default True
+        Display the figure.
+
+    Returns
+    -------
+    seasonal : pandas.DataFrame
+        Columns: season (start year), temp_C (one row per complete season).
+    stats_out : dict
+        slope_per_decade (deg C), r_squared, p_value, and increasing (bool,
+        True only if the slope is positive and p < 0.05).
+
+    Raises
+    ------
+    FileNotFoundError
+        If csv_path does not exist.
+    KeyError
+        If required columns or the requested variable are missing.
+    ValueError
+        If months are invalid, no data falls in those months, or fewer than
+        3 complete seasons are available.
+    """
+    months = list(months)
+    if not months or any(m < 1 or m > 12 for m in months) or len(set(months)) != len(months):
+        raise ValueError("months must be unique integers between 1 and 12.")
+
+    csv_path = Path(csv_path)
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"CSV not found: {csv_path}")
+
+    df = pd.read_csv(csv_path, parse_dates=["date"])
+
+    missing = {"date", "lat", "lon"} - set(df.columns)
+    if missing:
+        raise KeyError(f"CSV is missing required columns: {sorted(missing)}")
+
+    # Pick the temperature column (first non-coordinate column by default)
+    if variable is None:
+        coord_cols = {"date", "lat", "lon", "pressure_level", "level",
+                      "number", "expver"}
+        candidates = [c for c in df.columns if c not in coord_cols]
+        if not candidates:
+            raise KeyError("No data column found in CSV.")
+        variable = candidates[0]
+    elif variable not in df.columns:
+        raise KeyError(f"Variable '{variable}' not in CSV. Columns: {list(df.columns)}")
+
+    df = df.dropna(subset=[variable])
+
+    # Keep only the chosen months
+    df = df[df["date"].dt.month.isin(months)].copy()
+    if df.empty:
+        raise ValueError(f"No data found in months {months}.")
+
+    # ERA5 temperature is in Kelvin, convert to Celsius
+    temp = df[variable] - 273.15 if df[variable].mean() > 150 else df[variable]
+
+    # Season label = year the season starts. Months earlier in the calendar
+    # than the first month (e.g. Jan, Feb for a Nov start) belong to the
+    # previous year's season.
+    month = df["date"].dt.month
+    start_month = months[0]
+    df["season"] = np.where(month < start_month,
+                            df["date"].dt.year - 1, df["date"].dt.year)
+
+    # Area-weighted mean over the whole season
+    weight = np.cos(np.deg2rad(df["lat"]))
+    df = df.assign(w=weight, wt=temp * weight, month=month)
+
+    grouped = df.groupby("season")
+    seasonal = (grouped["wt"].sum() / grouped["w"].sum()).rename("temp_C")
+
+    # Drop incomplete seasons (must contain every requested month)
+    complete = grouped["month"].nunique() == len(months)
+    seasonal = seasonal[complete].reset_index()
+
+    if len(seasonal) < 3:
+        raise ValueError(
+            f"Need at least 3 complete seasons; found {len(seasonal)}."
+        )
+
+    # Linear regression of seasonal mean vs. start year
+    years = seasonal["season"].to_numpy()
+    fit = stats.linregress(years, seasonal["temp_C"].to_numpy())
+    slope_per_decade = fit.slope * 10
+
+    stats_out = {
+        "slope_per_decade": slope_per_decade,
+        "r_squared": fit.rvalue ** 2,
+        "p_value": fit.pvalue,
+        "increasing": bool(fit.slope > 0 and fit.pvalue < 0.05),
+    }
+
+    # Labels built from the months,"Nov-Feb"
+    label = f"{calendar.month_abbr[months[0]]}-{calendar.month_abbr[months[-1]]}"
+
+    fig, ax = plt.subplots(figsize=(11, 5))
+    ax.plot(years, seasonal["temp_C"], "o-", lw=1, ms=4, alpha=0.8,
+            label=f"{label} mean")
+    ax.plot(years, fit.intercept + fit.slope * years, "r-", lw=2,
+            label=f"Trend: {slope_per_decade:+.2f} °C/decade")
+    ax.set_xlabel(f"Season start year ({calendar.month_abbr[months[0]]} of year "
+                  f"to {calendar.month_abbr[months[-1]]} of next year)")
+    ax.set_ylabel("Temperature (°C)")
+    ax.set_title(f"{label} mean temperature by year "
+                 f"(R² = {stats_out['r_squared']:.3f}, p = {fit.pvalue:.3g})")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+
+    if save_path:
+        fig.savefig(save_path, dpi=200)
+    if show:
+        plt.show()
+
+    return seasonal, stats_out
